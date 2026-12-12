@@ -5,6 +5,8 @@ class AuthRequest(BaseModel):
     email: str
     password: str
     username: Optional[str] = None
+    theme: Optional[str] = "orange"
+    avatar: Optional[str] = None
 
 class ProfileUpdateRequest(BaseModel):
     email: str

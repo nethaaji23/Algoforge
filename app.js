@@ -4413,26 +4413,52 @@ async function syncLeaderboardFromDatabase() {
             const data = await resp.json();
             if (data && Array.isArray(data.users)) {
                 const dbMap = {};
+                let existingScores = {};
+                try { existingScores = JSON.parse(localStorage.getItem("algoforge_user_scores") || "{}"); } catch(e) {}
                 data.users.forEach(u => {
                     if (u.email) {
                         const emailLower = u.email.trim().toLowerCase();
+                        const dbScore = (typeof u.score === "number") ? u.score : 0;
                         dbMap[emailLower] = {
                             email: emailLower,
                             username: u.username || emailLower.split("@")[0],
                             avatar: u.avatar || `https://api.dicebear.com/7.x/identicon/svg?seed=${u.username || 'cadet'}`,
                             theme: u.theme || "orange",
-                            score: (typeof u.score === "number") ? u.score : 0,
+                            score: dbScore,
                             latency: (typeof u.latency === "number") ? u.latency : 0.0,
                             tests: u.tests || "0/36 Verified",
-                            status: u.status || (u.score > 0 ? "solving" : "enrolled"),
+                            status: u.status || (dbScore > 0 ? "solving" : "enrolled"),
                             registeredAt: u.registeredAt || Date.now(),
                             problemsSolved: u.problemsSolved || u.problems_solved || [],
                             recentSubmissions: u.recentSubmissions || u.recent_submissions || [],
                             password: u.password || ""
                         };
+                        existingScores[emailLower] = Math.max(existingScores[emailLower] || 0, dbScore);
                     }
                 });
                 localStorage.setItem("algoforge_registered_users", JSON.stringify(dbMap));
+                localStorage.setItem("algoforge_user_scores", JSON.stringify(existingScores));
+                if (currentUser && currentUser.email) {
+                    const me = dbMap[currentUser.email.trim().toLowerCase()];
+                    if (me) {
+                        currentUser = {
+                            ...currentUser,
+                            username: me.username,
+                            avatar: me.avatar || currentUser.avatar,
+                            theme: me.theme || currentUser.theme,
+                            score: Math.max(me.score || 0, currentUser.score || 0),
+                            latency: me.latency || currentUser.latency || 0.0,
+                            tests: me.tests || currentUser.tests,
+                            problemsSolved: (me.problemsSolved && me.problemsSolved.length) ? me.problemsSolved : (currentUser.problemsSolved || []),
+                            recentSubmissions: (me.recentSubmissions && me.recentSubmissions.length) ? me.recentSubmissions : (currentUser.recentSubmissions || [])
+                        };
+                        userLeaderboardStats.score = Math.max(userLeaderboardStats.score || 0, currentUser.score || 0);
+                        try {
+                            localStorage.setItem("algoforge_user", JSON.stringify(currentUser));
+                            localStorage.setItem("algoforge_current_user", JSON.stringify(currentUser));
+                        } catch(e) {}
+                    }
+                }
                 try { if (typeof renderHomeStandingLeaderboard === "function") renderHomeStandingLeaderboard(); } catch(e) {}
                 try { if (typeof renderChallengeSideLeaderboard === "function") renderChallengeSideLeaderboard(); } catch(e) {}
                 try { if (typeof renderCohortModalLeaderboard === "function") renderCohortModalLeaderboard(); } catch(e) {}
@@ -5143,6 +5169,7 @@ document.addEventListener("DOMContentLoaded", async () => {
 
     setupThemeSelector();
 
+    await syncLeaderboardFromDatabase();
     initCohortLeaderboard();
     try {
         const savedUserStr = localStorage.getItem("algoforge_user");
@@ -5150,16 +5177,23 @@ document.addEventListener("DOMContentLoaded", async () => {
             const parsed = JSON.parse(savedUserStr);
             let regUsers = {};
             try { regUsers = JSON.parse(localStorage.getItem("algoforge_registered_users") || "{}"); } catch(e) {}
-            if (parsed && parsed.email && regUsers[parsed.email.toLowerCase()]) {
-                currentUser = parsed;
-                const scores = JSON.parse(localStorage.getItem("algoforge_user_scores") || "{}");
-                if (typeof scores[parsed.email.toLowerCase()] === "number") {
-                    userLeaderboardStats.score = scores[parsed.email.toLowerCase()];
-                }
+            const dbMatch = (parsed && parsed.email) ? regUsers[parsed.email.toLowerCase()] : null;
+            if (parsed && parsed.email && dbMatch) {
+                currentUser = {
+                    ...parsed,
+                    ...dbMatch,
+                    score: Math.max(dbMatch.score || 0, parsed.score || 0)
+                };
+                userLeaderboardStats.score = currentUser.score || 0;
+                localStorage.setItem("algoforge_user", JSON.stringify(currentUser));
+                localStorage.setItem("algoforge_current_user", JSON.stringify(currentUser));
+                localStorage.setItem("algoforge_user_email", currentUser.email);
                 updateUserUI();
+                if (currentUser.theme) setTheme(currentUser.theme, false);
             } else {
                 currentUser = null;
                 localStorage.removeItem("algoforge_user");
+                localStorage.removeItem("algoforge_current_user");
             }
         }
     } catch(e) {}
@@ -7154,7 +7188,7 @@ window.executeFastAuth = async function(mode = "LOGIN") {
             return;
         }
 
-        if (!password) {
+        if (!password || password.length < 6) {
             if (passInput) {
                 passInput.focus();
                 passInput.classList.add("ring-2", "ring-error");
@@ -7166,49 +7200,84 @@ window.executeFastAuth = async function(mode = "LOGIN") {
                     bannerIcon.className = "material-symbols-outlined text-[18px] text-error shrink-0";
                     bannerIcon.textContent = "error";
                 }
-                bannerText.innerHTML = `<strong>Registration Required:</strong> Please enter a passkey/password for your account.`;
+                bannerText.innerHTML = `<strong>Registration Required:</strong> Please enter a passkey/password of at least 6 characters.`;
                 banner.classList.remove("hidden");
             }
             return;
         }
 
-        // 1. Save new cadet account to local registered users store with chosen template
+        const chosenTheme = currentSelectedTheme || "orange";
+        const themeCfg = THEME_CONFIG[chosenTheme] || { name: "Orange Stitch" };
+        const initialAvatar = `https://api.dicebear.com/7.x/identicon/svg?seed=${encodeURIComponent(username)}`;
+
+        // 1. Persist new account directly to the database backend (await result!)
+        let dbRegisteredUser = null;
+        try {
+            const regResp = await fetch(`${API_BASE_URL}/auth/register`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                    email: email.toLowerCase(),
+                    password,
+                    username,
+                    theme: chosenTheme,
+                    avatar: initialAvatar
+                })
+            });
+            const regData = await regResp.json().catch(() => ({}));
+            if (!regResp.ok) {
+                if (banner && bannerText) {
+                    banner.className = "mb-3.5 p-3 rounded-xl text-xs font-semibold flex items-start gap-2.5 shadow-sm transition-all border bg-error/15 border-error/40 text-error";
+                    if (bannerIcon) {
+                        bannerIcon.className = "material-symbols-outlined text-[18px] text-error shrink-0";
+                        bannerIcon.textContent = "error";
+                    }
+                    bannerText.innerHTML = `<strong>Registration Error:</strong> ${escapeHtml(regData.detail || regData.message || "Could not complete registration in database.")}`;
+                    banner.classList.remove("hidden");
+                }
+                return;
+            }
+            dbRegisteredUser = regData.user || null;
+        } catch (netErr) {
+            if (banner && bannerText) {
+                banner.className = "mb-3.5 p-3 rounded-xl text-xs font-semibold flex items-start gap-2.5 shadow-sm transition-all border bg-error/15 border-error/40 text-error";
+                if (bannerIcon) {
+                    bannerIcon.className = "material-symbols-outlined text-[18px] text-error shrink-0";
+                    bannerIcon.textContent = "wifi_off";
+                }
+                bannerText.innerHTML = `<strong>Database Unreachable:</strong> Unable to reach server to store your registration permanently. Please try again.`;
+                banner.classList.remove("hidden");
+            }
+            return;
+        }
+
+        // 2. Sync local cache and refresh leaderboard from database
         let registeredUsers = {};
         try {
             registeredUsers = JSON.parse(localStorage.getItem("algoforge_registered_users") || "{}");
         } catch(e) {}
 
-        const chosenTheme = currentSelectedTheme || "orange";
-        const themeCfg = THEME_CONFIG[chosenTheme] || { name: "Orange Stitch" };
-
         registeredUsers[email.toLowerCase()] = {
-            username: username,
+            username: (dbRegisteredUser && dbRegisteredUser.username) || username,
             email: email.toLowerCase(),
             password: password,
-            theme: chosenTheme,
-            avatar: `https://api.dicebear.com/7.x/identicon/svg?seed=${username}`,
-            score: 0,
-            latency: 0.0,
-            tests: "0/36 Verified",
-            registeredAt: Date.now()
+            theme: (dbRegisteredUser && dbRegisteredUser.theme) || chosenTheme,
+            avatar: (dbRegisteredUser && dbRegisteredUser.avatar) || initialAvatar,
+            score: (dbRegisteredUser && typeof dbRegisteredUser.score === "number") ? dbRegisteredUser.score : 0,
+            latency: (dbRegisteredUser && typeof dbRegisteredUser.latency === "number") ? dbRegisteredUser.latency : 0.0,
+            tests: (dbRegisteredUser && dbRegisteredUser.tests) || "0/36 Verified",
+            registeredAt: (dbRegisteredUser && dbRegisteredUser.registeredAt) || Date.now()
         };
 
         try {
             localStorage.setItem("algoforge_registered_users", JSON.stringify(registeredUsers));
         } catch(e) {}
 
-        // Also refresh leaderboard so this legally registered person is immediately known in cohort
+        await syncLeaderboardFromDatabase();
         if (typeof getEnrolledAttendees === "function") getEnrolledAttendees();
         if (typeof renderChallengeSideLeaderboard === "function") renderChallengeSideLeaderboard();
         if (typeof renderHomeStandingLeaderboard === "function") renderHomeStandingLeaderboard();
         if (typeof renderCohortModalLeaderboard === "function") renderCohortModalLeaderboard();
-
-        // 2. Sync registration to backend
-        fetch(`${API_BASE_URL}/auth/register`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ email, password, username })
-        }).catch(() => {});
 
         // 3. Certified App Standard: Redirect view back to Overview page with Login mode active!
         const tabLoginEl = document.getElementById("tab-login");
@@ -7368,74 +7437,83 @@ window.executeFastAuth = async function(mode = "LOGIN") {
         return;
     }
 
-    // Legally authorized cadet login
-    currentUser = {
-        email: existingAcc.email,
-        username: existingAcc.username,
-        theme: existingAcc.theme || currentSelectedTheme,
-        avatar: existingAcc.avatar || `https://api.dicebear.com/7.x/identicon/svg?seed=${existingAcc.username}`,
-        score: (typeof existingAcc.score === "number") ? existingAcc.score : (userLeaderboardStats.score || 0),
-        problemsSolved: existingAcc.problemsSolved || existingAcc.problems_solved || [],
-        recentSubmissions: existingAcc.recentSubmissions || existingAcc.recent_submissions || []
-    };
-
-    // Restore any persistent score for this user
-    try {
-        const scores = JSON.parse(localStorage.getItem("algoforge_user_scores") || "{}");
-        if (typeof scores[currentUser.email.toLowerCase()] === "number") {
-            userLeaderboardStats.score = scores[currentUser.email.toLowerCase()];
-        } else {
-            userLeaderboardStats.score = existingAcc.score || 0;
-        }
-    } catch(e) {
-        userLeaderboardStats.score = existingAcc.score || 0;
-    }
-
-    if (currentUser.theme) setTheme(currentUser.theme, true);
-
-    try {
-        localStorage.setItem("algoforge_user", JSON.stringify(currentUser));
-        localStorage.setItem("algoforge_current_user", JSON.stringify(currentUser));
-        updateUserUI();
-        if (typeof getEnrolledAttendees === "function") getEnrolledAttendees();
-        if (typeof renderChallengeSideLeaderboard === "function") renderChallengeSideLeaderboard();
-        if (typeof renderHomeStandingLeaderboard === "function") renderHomeStandingLeaderboard();
-        if (typeof renderCohortModalLeaderboard === "function") renderCohortModalLeaderboard();
-    } catch(e) {}
-
-    // Synchronize login and profile with NeonDB backend
+    // Authenticate directly against the persistent database FIRST
+    let backendVerifiedUser = null;
     try {
         const authResp = await fetch(`${API_BASE_URL}/auth/login`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ email: currentUser.email, password, username: currentUser.username })
+            body: JSON.stringify({ email: email.toLowerCase(), password, username: existingAcc.username })
         });
+        if (authResp.status === 404) {
+            if (banner && bannerText) {
+                banner.className = "mb-3.5 p-3 rounded-xl text-xs font-semibold flex items-start gap-2.5 shadow-sm transition-all border bg-amber-500/15 border-amber-500/40 text-amber-500";
+                if (bannerIcon) {
+                    bannerIcon.className = "material-symbols-outlined text-[18px] text-amber-500 shrink-0";
+                    bannerIcon.textContent = "warning";
+                }
+                bannerText.innerHTML = `<div class="space-y-1.5"><div><strong class="font-bold text-amber-400">Account Not Registered:</strong> No account found in database for <span class="font-mono underline">${escapeHtml(email)}</span>.</div><div class="text-on-surface-variant text-[11px] font-normal">Please register your account first before logging in.</div></div>`;
+                banner.classList.remove("hidden");
+            }
+            return;
+        }
+        if (authResp.status === 401) {
+            if (banner && bannerText) {
+                banner.className = "mb-3.5 p-3 rounded-xl text-xs font-semibold flex items-start gap-2.5 shadow-sm transition-all border bg-error/15 border-error/40 text-error";
+                if (bannerIcon) {
+                    bannerIcon.className = "material-symbols-outlined text-[18px] text-error shrink-0";
+                    bannerIcon.textContent = "error";
+                }
+                bannerText.innerHTML = `<strong>Authentication Failed:</strong> Incorrect password for <strong>${escapeHtml(email)}</strong>.`;
+                banner.classList.remove("hidden");
+            }
+            if (passInput) passInput.focus();
+            return;
+        }
         if (authResp.ok) {
             const authData = await authResp.json();
             if (authData && authData.user) {
-                currentUser = {
-                    ...currentUser,
-                    ...authData.user,
-                    score: typeof authData.user.score === "number" ? authData.user.score : currentUser.score,
-                    problemsSolved: authData.user.problemsSolved || currentUser.problemsSolved || [],
-                    recentSubmissions: authData.user.recentSubmissions || currentUser.recentSubmissions || []
-                };
+                backendVerifiedUser = authData.user;
                 if (authData.token) {
                     try { localStorage.setItem("algoforge_token", authData.token); } catch(e) {}
                 }
-                try {
-                    localStorage.setItem("algoforge_user", JSON.stringify(currentUser));
-                    localStorage.setItem("algoforge_current_user", JSON.stringify(currentUser));
-                } catch(e) {}
-                if (currentUser.theme) setTheme(currentUser.theme, false);
-                updateUserUI();
-                if (typeof renderHomeStandingLeaderboard === "function") renderHomeStandingLeaderboard();
-                if (typeof renderChallengeSideLeaderboard === "function") renderChallengeSideLeaderboard();
-                if (typeof renderCohortModalLeaderboard === "function") renderCohortModalLeaderboard();
-                if (typeof renderRecentSubmissionsList === "function") renderRecentSubmissionsList();
             }
         }
+    } catch(e) {
+        console.warn("[AlgoForge] Offline fallback login check:", e);
+    }
+
+    const activeUserSource = backendVerifiedUser || existingAcc;
+    currentUser = {
+        email: activeUserSource.email,
+        username: activeUserSource.username,
+        theme: activeUserSource.theme || currentSelectedTheme,
+        avatar: activeUserSource.avatar || `https://api.dicebear.com/7.x/identicon/svg?seed=${activeUserSource.username}`,
+        score: (typeof activeUserSource.score === "number") ? activeUserSource.score : 0,
+        latency: (typeof activeUserSource.latency === "number") ? activeUserSource.latency : 0.0,
+        tests: activeUserSource.tests || "0/36 Verified",
+        problemsSolved: activeUserSource.problemsSolved || activeUserSource.problems_solved || [],
+        recentSubmissions: activeUserSource.recentSubmissions || activeUserSource.recent_submissions || []
+    };
+
+    userLeaderboardStats.score = currentUser.score || 0;
+    try {
+        const scores = JSON.parse(localStorage.getItem("algoforge_user_scores") || "{}");
+        scores[currentUser.email.toLowerCase()] = userLeaderboardStats.score;
+        localStorage.setItem("algoforge_user_scores", JSON.stringify(scores));
+        localStorage.setItem("algoforge_user", JSON.stringify(currentUser));
+        localStorage.setItem("algoforge_current_user", JSON.stringify(currentUser));
+        localStorage.setItem("algoforge_user_email", currentUser.email);
     } catch(e) {}
+
+    if (currentUser.theme) setTheme(currentUser.theme, false);
+    updateUserUI();
+    await syncLeaderboardFromDatabase();
+    if (typeof getEnrolledAttendees === "function") getEnrolledAttendees();
+    if (typeof renderChallengeSideLeaderboard === "function") renderChallengeSideLeaderboard();
+    if (typeof renderHomeStandingLeaderboard === "function") renderHomeStandingLeaderboard();
+    if (typeof renderCohortModalLeaderboard === "function") renderCohortModalLeaderboard();
+    if (typeof renderRecentSubmissionsList === "function") renderRecentSubmissionsList();
 
     if (banner) banner.classList.add("hidden");
 
@@ -12390,6 +12468,20 @@ window.getEmptyFunctionStub = getEmptyFunctionStub;
                                     scores[currentUser.email.toLowerCase()] = userLeaderboardStats.score;
                                     localStorage.setItem("algoforge_user_scores", JSON.stringify(scores));
                                 } catch(e) {}
+                                if (typeof recordUserSubmission === "function") {
+                                    recordUserSubmission({
+                                        id: "mcq_" + Date.now(),
+                                        problemId: q.id || ("AF" + (idx + 1)),
+                                        title: `${q.id || "AF" + (idx + 1)}: ${q.title || "MCQ Diagnostic"}`,
+                                        mode: "Challenge Mode",
+                                        passed: true,
+                                        statusBadge: "Verified",
+                                        latency: "1.2 ms",
+                                        score: 10,
+                                        language: "mcq",
+                                        timeAgo: "Just now"
+                                    });
+                                }
                             }
                             if (typeof renderChallengeSideLeaderboard === "function") renderChallengeSideLeaderboard();
                             if (typeof renderHomeStandingLeaderboard === "function") renderHomeStandingLeaderboard();
@@ -14198,7 +14290,6 @@ function setupHomeDashboardListeners() {
 }
 
 document.addEventListener("DOMContentLoaded", () => {
-    try { syncLeaderboardFromDatabase(); } catch(e) {}
     try { updateLandingMicroGrid(); } catch(e) {}
     try { setupHomeDashboardListeners(); } catch(e) {}
 });
@@ -14864,16 +14955,42 @@ function setupSettingsModal() {
 
     // Save & Persist Button
     if (saveBtn) {
-        saveBtn.addEventListener("click", () => {
-            if (!currentUser) currentUser = { email: "operator@algoforge.dev", username: "Nethaaji S." };
-            if (stagedAvatarUrl) currentUser.avatar = stagedAvatarUrl;
+        saveBtn.addEventListener("click", async () => {
+            if (stagedAvatarUrl && currentUser) currentUser.avatar = stagedAvatarUrl;
             if (stagedThemeId) {
-                currentUser.theme = stagedThemeId;
+                if (currentUser) currentUser.theme = stagedThemeId;
                 setTheme(stagedThemeId, true);
             }
-            try {
-                localStorage.setItem("algoforge_user", JSON.stringify(currentUser));
-            } catch(e) {}
+            if (currentUser) {
+                try {
+                    localStorage.setItem("algoforge_user", JSON.stringify(currentUser));
+                    localStorage.setItem("algoforge_current_user", JSON.stringify(currentUser));
+                } catch(e) {}
+                if (currentUser.email && currentUser.email.includes("@")) {
+                    try {
+                        const upResp = await fetch(`${API_BASE_URL}/auth/update-profile`, {
+                            method: "POST",
+                            headers: { "Content-Type": "application/json" },
+                            body: JSON.stringify({
+                                email: currentUser.email,
+                                avatar: currentUser.avatar,
+                                theme: currentUser.theme
+                            })
+                        });
+                        if (upResp.ok) {
+                            const upData = await upResp.json();
+                            if (upData && upData.user) {
+                                currentUser = { ...currentUser, ...upData.user };
+                                localStorage.setItem("algoforge_user", JSON.stringify(currentUser));
+                                localStorage.setItem("algoforge_current_user", JSON.stringify(currentUser));
+                                if (typeof syncLeaderboardFromDatabase === "function") syncLeaderboardFromDatabase();
+                            }
+                        }
+                    } catch(e) {
+                        console.warn("[AlgoForge] Notice updating profile in DB:", e);
+                    }
+                }
+            }
             updateUserUI();
             closeSettingsModal();
             if (typeof showSystemNotification === "function") {
@@ -15174,28 +15291,48 @@ function recordUserSubmission(sub) {
     }
     renderRecentSubmissionsList();
 
-    // Async sync with NeonDB database
+    // Persist submission permanently to database (PostgreSQL / MongoDB)
     try {
         const activeEmail = (currentUser && currentUser.email) ? currentUser.email : (localStorage.getItem("algoforge_user_email") || "");
         if (activeEmail && activeEmail.includes("@")) {
+            const isPassed = (sub.passed === true || sub.status === "PASS");
+            let numericScore = 0;
+            if (isPassed) {
+                if (typeof sub.score === "number") {
+                    numericScore = Math.round(sub.score);
+                } else {
+                    const parsedInt = parseInt(String(sub.score || "").replace(/[^\d-]/g, ""), 10);
+                    numericScore = !isNaN(parsedInt) ? parsedInt : 10;
+                }
+            }
+            const derivedProbId = sub.problemId || sub.problem || (sub.title ? String(sub.title).split(":")[0].trim() : "AF-01");
+            const derivedLatency = parseFloat(String(sub.latency || "0.8").replace(/[^\d.]/g, "")) || 0.8;
+
             fetch(`${API_BASE_URL}/user/record-submission`, {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({
                     email: activeEmail,
-                    problem_id: sub.problemId || sub.problem || "AF-01",
+                    problem_id: derivedProbId,
                     mode: sub.mode || "challenge",
-                    score: sub.score || (sub.passed ? 10 : 0),
-                    latency: parseFloat(sub.latency) || 0.8,
-                    passed: sub.passed === true || sub.status === "PASS",
+                    score: numericScore,
+                    latency: derivedLatency,
+                    passed: isPassed,
                     code: sub.code || "",
                     language: sub.language || "python",
                     details: sub
                 })
-            }).then(r => r.json()).then(data => {
+            }).then(r => r.ok ? r.json() : null).then(data => {
                 if (data && data.user) {
-                    currentUser = data.user;
-                    localStorage.setItem("algoforge_current_user", JSON.stringify(data.user));
+                    currentUser = { ...currentUser, ...data.user };
+                    userLeaderboardStats.score = (typeof data.user.score === "number") ? data.user.score : userLeaderboardStats.score;
+                    localStorage.setItem("algoforge_user", JSON.stringify(currentUser));
+                    localStorage.setItem("algoforge_current_user", JSON.stringify(currentUser));
+                    try {
+                        const scores = JSON.parse(localStorage.getItem("algoforge_user_scores") || "{}");
+                        scores[activeEmail.toLowerCase()] = userLeaderboardStats.score;
+                        localStorage.setItem("algoforge_user_scores", JSON.stringify(scores));
+                    } catch(e) {}
                     if (typeof syncLeaderboardFromDatabase === "function") syncLeaderboardFromDatabase();
                 }
             }).catch(e => console.warn("Notice: background db submission sync:", e));

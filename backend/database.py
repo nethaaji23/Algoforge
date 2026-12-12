@@ -18,11 +18,15 @@ DEFAULT_NEON_URL = (
     "postgresql://neondb_owner:npg_2saDWoIA3tiP@ep-proud-bar-b4voafnv-pooler.c-6.us-east-2.aws.neon.tech/neondb?sslmode=require"
 )
 
-DATABASE_URL = os.getenv("DATABASE_URL", DEFAULT_NEON_URL)
+DATABASE_URL = (os.getenv("DATABASE_URL") or DEFAULT_NEON_URL).strip()
 
 # SQLAlchemy expects postgresql:// (not postgres://)
 if DATABASE_URL.startswith("postgres://"):
     DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql://", 1)
+
+SQL_CONNECTION_ERROR: Optional[str] = None
+ACTIVE_SQL_DRIVER: str = "sqlite"
+_LAST_PG_RETRY_TS: float = 0.0
 
 Base = declarative_base()
 
@@ -134,53 +138,98 @@ class DBSubmissionLog(Base):
         }
 
 def create_db_engine():
-    """Create database engine with automatic fallback to local SQLite if remote PostgreSQL is unreachable."""
-    try:
-        if "postgresql" in DATABASE_URL and "@" in DATABASE_URL:
-            import socket
-            import concurrent.futures
-            host = DATABASE_URL.split("@")[1].split("/")[0].split(":")[0]
-            executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-            try:
-                future = executor.submit(socket.gethostbyname, host)
-                ip = future.result(timeout=0.8)
-                if not ip:
-                    raise ConnectionError("DNS resolution failed for PostgreSQL host.")
-            finally:
-                try:
-                    executor.shutdown(wait=False, cancel_futures=True)
-                except TypeError:
-                    executor.shutdown(wait=False)
+    """Create database engine with psycopg2/pg8000 PostgreSQL drivers and SQLite fallback."""
+    global SQL_CONNECTION_ERROR, ACTIVE_SQL_DRIVER
+    pg_url = (os.getenv("DATABASE_URL") or DEFAULT_NEON_URL).strip()
+    if pg_url.startswith("postgres://"):
+        pg_url = pg_url.replace("postgres://", "postgresql://", 1)
 
-        engine = create_engine(
-            DATABASE_URL,
-            pool_pre_ping=True,
-            connect_args={"connect_timeout": 2} if "postgresql" in DATABASE_URL else {}
-        )
-        with engine.connect() as conn:
-            pass
-        print(f"[AlgoForge Database] Connected successfully to primary database: {DATABASE_URL.split('@')[-1] if '@' in DATABASE_URL else DATABASE_URL}")
-        return engine
-    except Exception as e:
-        print(f"[AlgoForge Database] WARNING: Could not connect to primary database ({e}). Falling back to local SQLite.")
-        if os.environ.get("VERCEL") or os.environ.get("AWS_LAMBDA_FUNCTION_NAME"):
-            sqlite_path = "/tmp/algoforge.db"
-            # Copy existing local db to /tmp if it doesn't exist yet
-            orig_path = os.path.join(os.path.dirname(__file__), "algoforge.db")
-            if os.path.exists(orig_path) and not os.path.exists(sqlite_path):
-                try:
-                    import shutil
-                    shutil.copyfile(orig_path, sqlite_path)
-                except Exception:
-                    pass
-        else:
-            sqlite_path = os.path.join(os.path.dirname(__file__), "algoforge.db")
-        fallback_url = f"sqlite:///{sqlite_path}"
-        engine = create_engine(fallback_url, connect_args={"check_same_thread": False})
-        return engine
+    errors = []
+    # 1. Try primary PostgreSQL driver (psycopg2) with generous cold-start timeout
+    if "postgresql" in pg_url:
+        try:
+            eng = create_engine(
+                pg_url,
+                pool_pre_ping=True,
+                pool_recycle=180,
+                connect_args={"connect_timeout": 10}
+            )
+            with eng.connect() as conn:
+                conn.execute(text("SELECT 1"))
+            SQL_CONNECTION_ERROR = None
+            ACTIVE_SQL_DRIVER = "psycopg2"
+            print(f"[AlgoForge Database] Connected via psycopg2 to: {pg_url.split('@')[-1] if '@' in pg_url else pg_url}")
+            return eng
+        except Exception as e1:
+            errors.append(f"psycopg2: {e1}")
+
+        # 2. Try pure-Python PostgreSQL driver (pg8000) if psycopg2 failed or is unavailable
+        try:
+            import ssl
+            base_url = pg_url.split("?")[0]
+            if base_url.startswith("postgresql+psycopg2://"):
+                pg8000_url = base_url.replace("postgresql+psycopg2://", "postgresql+pg8000://", 1)
+            else:
+                pg8000_url = base_url.replace("postgresql://", "postgresql+pg8000://", 1)
+            ssl_ctx = ssl.create_default_context()
+            eng = create_engine(
+                pg8000_url,
+                pool_pre_ping=True,
+                pool_recycle=180,
+                connect_args={"ssl_context": ssl_ctx, "timeout": 10}
+            )
+            with eng.connect() as conn:
+                conn.execute(text("SELECT 1"))
+            SQL_CONNECTION_ERROR = None
+            ACTIVE_SQL_DRIVER = "pg8000"
+            print(f"[AlgoForge Database] Connected via pg8000 to: {base_url.split('@')[-1] if '@' in base_url else base_url}")
+            return eng
+        except Exception as e2:
+            errors.append(f"pg8000: {e2}")
+
+    SQL_CONNECTION_ERROR = " | ".join(errors) if errors else "PostgreSQL URL not configured"
+    print(f"[AlgoForge Database] WARNING: Could not connect to primary database ({SQL_CONNECTION_ERROR}). Falling back to local SQLite.")
+    ACTIVE_SQL_DRIVER = "sqlite"
+    if os.environ.get("VERCEL") or os.environ.get("AWS_LAMBDA_FUNCTION_NAME"):
+        sqlite_path = "/tmp/algoforge.db"
+        orig_path = os.path.join(os.path.dirname(__file__), "algoforge.db")
+        if os.path.exists(orig_path) and not os.path.exists(sqlite_path):
+            try:
+                import shutil
+                shutil.copyfile(orig_path, sqlite_path)
+            except Exception:
+                pass
+    else:
+        sqlite_path = os.path.join(os.path.dirname(__file__), "algoforge.db")
+    fallback_url = f"sqlite:///{sqlite_path}"
+    eng = create_engine(fallback_url, connect_args={"check_same_thread": False})
+    return eng
 
 engine = create_db_engine()
 SessionLocal = scoped_session(sessionmaker(autocommit=False, autoflush=False, bind=engine))
+
+def ensure_persistent_db():
+    """If currently running on temporary SQLite fallback, periodically retry connecting to MongoDB or NeonDB."""
+    global engine, SessionLocal, _LAST_PG_RETRY_TS
+    if mongo_manager.is_connected or ("postgresql" in str(engine.url)):
+        return
+    now = time.time()
+    if now - _LAST_PG_RETRY_TS < 30.0:
+        return
+    _LAST_PG_RETRY_TS = now
+    try:
+        if not mongo_manager.is_connected and not mongo_manager.has_placeholders:
+            mongo_manager.init_connection()
+            if mongo_manager.is_connected:
+                return
+        new_eng = create_db_engine()
+        if "postgresql" in str(new_eng.url):
+            SessionLocal.remove()
+            engine = new_eng
+            SessionLocal = scoped_session(sessionmaker(autocommit=False, autoflush=False, bind=engine))
+            Base.metadata.create_all(bind=engine)
+    except Exception as e:
+        print(f"[AlgoForge Database] Reconnect check notice: {e}")
 
 def init_db():
     """Initializes MongoDB Atlas connection or falls back to relational database."""
@@ -277,6 +326,7 @@ def init_db():
 
 # Database helper functions
 def db_get_user(email: str):
+    ensure_persistent_db()
     if mongo_manager.is_connected:
         return mongo_manager.get_user(email)
     session = SessionLocal()
@@ -287,6 +337,7 @@ def db_get_user(email: str):
         session.close()
 
 def db_create_user(email: str, username: str, password: str, avatar: Optional[str] = None, theme: str = "orange"):
+    ensure_persistent_db()
     if mongo_manager.is_connected:
         return mongo_manager.create_user(email, username, password, avatar, theme)
     session = SessionLocal()
@@ -335,6 +386,7 @@ def db_create_user(email: str, username: str, password: str, avatar: Optional[st
         session.close()
 
 def db_update_profile(email: str, avatar: Optional[str] = None, theme: Optional[str] = None, score: Optional[int] = None, latency: Optional[float] = None, tests: Optional[str] = None):
+    ensure_persistent_db()
     if mongo_manager.is_connected:
         return mongo_manager.update_profile(email, avatar, theme, score, latency, tests)
     session = SessionLocal()
@@ -374,6 +426,7 @@ def db_record_user_submission(
     submission_details: Optional[Dict[str, Any]] = None
 ) -> Optional[Dict[str, Any]]:
     """Records a real problem attempt/solve in the database, updating the user's solved list, score, and submissions."""
+    ensure_persistent_db()
     if mongo_manager.is_connected:
         return mongo_manager.record_user_submission(
             email=email,
@@ -534,6 +587,7 @@ def db_update_learning_progress(email: str, algo_id: str, problem_id: Optional[s
 
 def db_get_all_users() -> List[Dict[str, Any]]:
     """Returns ONLY the registered users whose details are stored in the database, ordered by rank."""
+    ensure_persistent_db()
     if mongo_manager.is_connected:
         return mongo_manager.get_all_users()
     session = SessionLocal()
@@ -602,13 +656,19 @@ def db_get_active_engine_name() -> str:
     if mongo_manager.is_connected:
         return "MongoDB Atlas Active (algoforgecluster)"
     elif "postgresql" in str(engine.url):
-        return "NeonDB PostgreSQL Active"
+        return f"NeonDB PostgreSQL Active ({ACTIVE_SQL_DRIVER})"
     else:
-        return "Local SQLite Active (Fallback)"
+        return "Local SQLite Active (Temporary Fallback)"
 
 def db_get_status() -> Dict[str, Any]:
+    ensure_persistent_db()
+    is_persistent = mongo_manager.is_connected or ("postgresql" in str(engine.url))
     return {
         "activeEngine": db_get_active_engine_name(),
+        "isPersistent": is_persistent,
+        "isTemporaryStorage": not is_persistent,
+        "activeSqlDriver": ACTIVE_SQL_DRIVER,
+        "sqlError": SQL_CONNECTION_ERROR,
         "mongoConnected": mongo_manager.is_connected,
         "mongoError": mongo_manager.connection_error,
         "mongoPlaceholders": mongo_manager.has_placeholders,

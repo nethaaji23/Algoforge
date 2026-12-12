@@ -64,7 +64,12 @@ def save_registered_users():
 
 REGISTERED_USERS = load_registered_users()
 
-# Initialize Database on startup
+# Initialize Database immediately (supports both Uvicorn lifespan and Vercel ASGI adapters)
+try:
+    init_db()
+except Exception as e:
+    print(f"[AlgoForge] Error initializing database on import: {e}")
+
 @app.on_event("startup")
 def on_startup():
     try:
@@ -74,11 +79,14 @@ def on_startup():
 
 @app.get("/api/health")
 async def health_check():
+    status_info = db_get_status()
     return {
         "status": "online",
         "engine": "AlgoForge 2D Telemetry & MongoDB / Cloud Core",
-        "version": "2.7.0",
-        "database": db_get_active_engine_name()
+        "version": "2.7.1",
+        "database": status_info["activeEngine"],
+        "persistent": status_info["isPersistent"],
+        "temporaryStorage": status_info["isTemporaryStorage"]
     }
 
 @app.get("/api/db/status")
@@ -94,8 +102,12 @@ async def get_all_registered_users():
     """
     try:
         db_users = db_get_all_users()
-        if db_users and len(db_users) > 0:
-            return {"users": db_users, "total": len(db_users), "source": "database"}
+        return {
+            "users": db_users,
+            "total": len(db_users),
+            "source": "database",
+            "engine": db_get_active_engine_name()
+        }
     except Exception as e:
         print(f"[AlgoForge API] Error reading users from database: {e}")
 
@@ -154,9 +166,11 @@ async def register(req: AuthRequest):
         email=email_clean,
         username=username_clean,
         password=req.password,
-        avatar=f"https://api.dicebear.com/7.x/identicon/svg?seed={username_clean}",
-        theme="orange"
+        avatar=req.avatar or f"https://api.dicebear.com/7.x/identicon/svg?seed={username_clean}",
+        theme=req.theme or "orange"
     )
+    if not user_record:
+        raise HTTPException(status_code=500, detail="Failed to store user account in database.")
 
     # Log registration audit event in database
     db_log_registration(email=email_clean, username=username_clean, status="SUCCESS")
@@ -215,15 +229,7 @@ async def update_profile(req: ProfileUpdateRequest):
         score=req.score
     )
     if not user:
-        user = db_create_user(
-            email=email_clean,
-            username=email_clean.split("@")[0].capitalize(),
-            password="Password123!",
-            avatar=req.avatar,
-            theme=req.theme or "orange"
-        )
-        if req.score:
-            user = db_update_profile(email=email_clean, score=req.score)
+        raise HTTPException(status_code=404, detail="User not found in database.")
 
     user_dict = user.to_dict()
     REGISTERED_USERS[email_clean] = user_dict
