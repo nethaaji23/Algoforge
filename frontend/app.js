@@ -37,9 +37,13 @@
 
 const API_BASE_URL = (function() {
     if (typeof window !== "undefined") {
+        const host = window.location.hostname || "";
         if (window.location.protocol === "file:") return "http://localhost:8080/api";
+        if (host.endsWith("github.io") || host === "github.io") {
+            return "https://algoforge-sage.vercel.app/api";
+        }
         if (window.location.port && window.location.port !== "8080" && window.location.port !== "80" && window.location.port !== "443") {
-            return (window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1") ? "http://localhost:8080/api" : "/api";
+            return (host === "localhost" || host === "127.0.0.1") ? "http://localhost:8080/api" : "/api";
         }
     }
     return "/api";
@@ -5222,7 +5226,7 @@ async function fetchQuestionBanksFromBackend() {
 
     try {
 
-        const expRes = await fetch('/api/questions/experience');
+        const expRes = await fetch(`${API_BASE_URL}/questions/experience`);
 
         if (expRes.ok) {
 
@@ -5246,7 +5250,7 @@ async function fetchQuestionBanksFromBackend() {
 
     try {
 
-        const chalRes = await fetch('/api/questions/challenge');
+        const chalRes = await fetch(`${API_BASE_URL}/questions/challenge`);
 
         if (chalRes.ok) {
 

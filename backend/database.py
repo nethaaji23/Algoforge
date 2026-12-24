@@ -188,21 +188,14 @@ def create_db_engine():
             errors.append(f"pg8000: {e2}")
 
     SQL_CONNECTION_ERROR = " | ".join(errors) if errors else "PostgreSQL URL not configured"
-    print(f"[AlgoForge Database] WARNING: Could not connect to primary database ({SQL_CONNECTION_ERROR}). Falling back to local SQLite.")
-    ACTIVE_SQL_DRIVER = "sqlite"
-    if os.environ.get("VERCEL") or os.environ.get("AWS_LAMBDA_FUNCTION_NAME"):
-        sqlite_path = "/tmp/algoforge.db"
-        orig_path = os.path.join(os.path.dirname(__file__), "algoforge.db")
-        if os.path.exists(orig_path) and not os.path.exists(sqlite_path):
-            try:
-                import shutil
-                shutil.copyfile(orig_path, sqlite_path)
-            except Exception:
-                pass
-    else:
-        sqlite_path = os.path.join(os.path.dirname(__file__), "algoforge.db")
-    fallback_url = f"sqlite:///{sqlite_path}"
-    eng = create_engine(fallback_url, connect_args={"check_same_thread": False})
+    print(f"[AlgoForge Database] WARNING: Could not connect to primary database ({SQL_CONNECTION_ERROR}). Using in-memory fallback (no temporary .db file written).")
+    ACTIVE_SQL_DRIVER = "memory"
+    from sqlalchemy.pool import StaticPool
+    eng = create_engine(
+        "sqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool
+    )
     return eng
 
 engine = create_db_engine()
@@ -658,7 +651,7 @@ def db_get_active_engine_name() -> str:
     elif "postgresql" in str(engine.url):
         return f"NeonDB PostgreSQL Active ({ACTIVE_SQL_DRIVER})"
     else:
-        return "Local SQLite Active (Temporary Fallback)"
+        return "Offline In-Memory Fallback (No Disk DB)"
 
 def db_get_status() -> Dict[str, Any]:
     ensure_persistent_db()
