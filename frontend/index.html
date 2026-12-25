@@ -5208,26 +5208,51 @@ tailwind.config = {
     </div>
 
     <!-- MAIN APP SCRIPT -->
- <script type="module">
+    <script>
+      window.__resolveFirebaseReady = null;
+      window.firebaseReady = new Promise((resolve) => {
+        window.__resolveFirebaseReady = resolve;
+      });
+    </script>
+    <script type="module">
       import { initializeApp } from "https://www.gstatic.com/firebasejs/13.5.1/firebase-app.js";
       import { getAnalytics } from "https://www.gstatic.com/firebasejs/13.5.1/firebase-analytics.js";
-      import { getFirestore } from "https://www.gstatic.com/firebasejs/13.5.1/firebase-firestore.js";
-      import { getStorage } from "https://www.gstatic.com/firebasejs/13.5.1/firebase-storage.js";   
-const firebaseConfig = {
-  apiKey: "AIzaSyD1ZWH_oR4njKPgHnnCsZ8tFjupdNFv7Z8",
-  authDomain: "algoforge-5c065.firebaseapp.com",
-  projectId: "algoforge-5c065",
-  storageBucket: "algoforge-5c065.firebasestorage.app",
-  messagingSenderId: "279832024360",
-  appId: "1:279832024360:web:7529c86e0055c0f0d9ec1d",
-  measurementId: "G-Q2LMG66PLF"
-};
+      import {
+        getFirestore,
+        collection,
+        doc,
+        getDoc,
+        getDocs,
+        setDoc,
+        updateDoc,
+        addDoc
+      } from "https://www.gstatic.com/firebasejs/13.5.1/firebase-firestore.js";
+      import { getStorage } from "https://www.gstatic.com/firebasejs/13.5.1/firebase-storage.js";
 
-  // Initialize Firebase
-   const firebaseApp = initializeApp(firebaseConfig);
-      window.firebaseAnalytics = getAnalytics(firebaseApp);
-      window.firebaseDb = getFirestore(firebaseApp);
-      window.firebaseStorage = getStorage(firebaseApp);
+      const firebaseConfig = {
+        apiKey: "AIzaSyD1ZWH_oR4njKPgHnnCsZ8tFjupdNFv7Z8",
+        authDomain: "algoforge-5c065.firebaseapp.com",
+        projectId: "algoforge-5c065",
+        storageBucket: "algoforge-5c065.firebasestorage.app",
+        messagingSenderId: "279832024360",
+        appId: "1:279832024360:web:7529c86e0055c0f0d9ec1d",
+        measurementId: "G-Q2LMG66PLF"
+      };
+
+      try {
+        const firebaseApp = initializeApp(firebaseConfig);
+        window.firebaseDb = getFirestore(firebaseApp);
+        window.firebaseStorage = getStorage(firebaseApp);
+        window.fb = { collection, doc, getDoc, getDocs, setDoc, updateDoc, addDoc };
+        try { window.firebaseAnalytics = getAnalytics(firebaseApp); } catch (e) {}
+        console.log("[AlgoForge Firebase] Initialized Firestore & Storage (algoforge-5c065).");
+      } catch (err) {
+        console.error("[AlgoForge Firebase] Init failed:", err);
+      } finally {
+        if (typeof window.__resolveFirebaseReady === "function") {
+          window.__resolveFirebaseReady(Boolean(window.firebaseDb && window.fb));
+        }
+      }
     </script>
     <script src="app.js"></script>
 

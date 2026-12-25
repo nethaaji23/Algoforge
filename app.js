@@ -49,6 +49,233 @@ const API_BASE_URL = (function() {
     return "/api";
 })();
 
+// ============================================================================
+// FIREBASE CLOUD FIRESTORE ADAPTER (Primary Cloud Persistence: algoforge-5c065)
+// ============================================================================
+const AlgoForgeFirebase = {
+    async ensureReady(timeoutMs = 3500) {
+        if (window.firebaseDb && window.fb) return true;
+        if (!window.firebaseReady) return false;
+        try {
+            const ok = await Promise.race([
+                window.firebaseReady,
+                new Promise(res => setTimeout(() => res(false), timeoutMs))
+            ]);
+            return Boolean(ok && window.firebaseDb && window.fb);
+        } catch (e) {
+            return false;
+        }
+    },
+
+    async getAllUsers() {
+        const ready = await this.ensureReady();
+        if (!ready) return null;
+        try {
+            const snap = await window.fb.getDocs(window.fb.collection(window.firebaseDb, "users"));
+            const list = [];
+            snap.forEach(d => {
+                const u = d.data();
+                if (u && u.email) {
+                    list.push({
+                        ...u,
+                        email: u.email.trim().toLowerCase(),
+                        score: (typeof u.score === "number") ? u.score : 0,
+                        latency: (typeof u.latency === "number") ? u.latency : 0.0,
+                        problemsSolved: Array.isArray(u.problemsSolved) ? u.problemsSolved : [],
+                        recentSubmissions: Array.isArray(u.recentSubmissions) ? u.recentSubmissions : []
+                    });
+                }
+            });
+            list.sort((a, b) => (b.score - a.score) || ((a.latency || 999) - (b.latency || 999)));
+            return list;
+        } catch (e) {
+            console.warn("[AlgoForge Firebase] getAllUsers failed:", e);
+            return null;
+        }
+    },
+
+    async getUser(email) {
+        const ready = await this.ensureReady();
+        if (!ready || !email) return null;
+        try {
+            const eLow = email.trim().toLowerCase();
+            const ref = window.fb.doc(window.firebaseDb, "users", eLow);
+            const snap = await window.fb.getDoc(ref);
+            return snap.exists() ? snap.data() : null;
+        } catch (e) {
+            console.warn("[AlgoForge Firebase] getUser failed:", e);
+            return null;
+        }
+    },
+
+    async registerUser({ email, username, password, theme, avatar }) {
+        const ready = await this.ensureReady();
+        if (!ready) return { ok: false, unavailable: true, detail: "Firebase not ready" };
+        try {
+            const eLow = email.trim().toLowerCase();
+            const ref = window.fb.doc(window.firebaseDb, "users", eLow);
+            const existing = await window.fb.getDoc(ref);
+            if (existing.exists()) {
+                return { ok: false, status: 400, detail: `An account with email '${eLow}' is already registered in Firebase. Please log in directly.` };
+            }
+            const now = Date.now();
+            const userDoc = {
+                email: eLow,
+                username: username || eLow.split("@")[0],
+                password: password,
+                avatar: avatar || `https://api.dicebear.com/7.x/identicon/svg?seed=${encodeURIComponent(username || eLow.split("@")[0])}`,
+                theme: theme || "orange",
+                score: 0,
+                latency: 0.0,
+                tests: "0/36 Verified",
+                status: "enrolled",
+                registeredAt: now,
+                problemsSolved: [],
+                solvedCount: 0,
+                attemptsCount: 0,
+                recentSubmissions: [],
+                learningProgress: [],
+                savedCode: {},
+                updatedAt: now
+            };
+            await window.fb.setDoc(ref, userDoc);
+            try {
+                await window.fb.addDoc(window.fb.collection(window.firebaseDb, "registration_logs"), {
+                    email: eLow,
+                    username: userDoc.username,
+                    status: "SUCCESS",
+                    createdAt: new Date().toISOString()
+                });
+            } catch (e) {}
+            const safeUser = { ...userDoc };
+            delete safeUser.password;
+            console.log("[AlgoForge Firebase] Registered user in Firestore:", eLow);
+            return { ok: true, status: 200, user: safeUser };
+        } catch (e) {
+            console.error("[AlgoForge Firebase] registerUser error:", e);
+            return { ok: false, status: 500, detail: e.message || "Firestore write failed." };
+        }
+    },
+
+    async loginUser(email, password) {
+        const ready = await this.ensureReady();
+        if (!ready) return { ok: false, unavailable: true };
+        try {
+            const eLow = email.trim().toLowerCase();
+            const userDoc = await this.getUser(eLow);
+            if (!userDoc) return { ok: false, status: 404, detail: `No account found for ${eLow}.` };
+            if (userDoc.password && password && userDoc.password !== password) {
+                return { ok: false, status: 401, detail: `Incorrect password for ${eLow}.` };
+            }
+            const safeUser = { ...userDoc };
+            delete safeUser.password;
+            return { ok: true, status: 200, user: safeUser };
+        } catch (e) {
+            console.warn("[AlgoForge Firebase] loginUser error:", e);
+            return { ok: false, unavailable: true };
+        }
+    },
+
+    async updateProfile(email, updates) {
+        const ready = await this.ensureReady();
+        if (!ready || !email) return null;
+        try {
+            const eLow = email.trim().toLowerCase();
+            const ref = window.fb.doc(window.firebaseDb, "users", eLow);
+            const clean = { updatedAt: Date.now() };
+            if (updates.avatar) clean.avatar = updates.avatar;
+            if (updates.theme) clean.theme = updates.theme;
+            await window.fb.setDoc(ref, clean, { merge: true });
+            const updated = await window.fb.getDoc(ref);
+            if (updated.exists()) {
+                const safeUser = { ...updated.data() };
+                delete safeUser.password;
+                return safeUser;
+            }
+            return null;
+        } catch (e) {
+            console.warn("[AlgoForge Firebase] updateProfile error:", e);
+            return null;
+        }
+    },
+
+    async recordSubmission(email, payload) {
+        const ready = await this.ensureReady();
+        if (!ready || !email) return null;
+        try {
+            const eLow = email.trim().toLowerCase();
+            const ref = window.fb.doc(window.firebaseDb, "users", eLow);
+            const snap = await window.fb.getDoc(ref);
+            const existing = snap.exists() ? snap.data() : {
+                email: eLow,
+                username: (currentUser && currentUser.username) || eLow.split("@")[0],
+                score: 0,
+                latency: 0.0,
+                problemsSolved: [],
+                attemptsCount: 0,
+                recentSubmissions: []
+            };
+            const solvedList = Array.isArray(existing.problemsSolved) ? [...existing.problemsSolved] : [];
+            let newScore = typeof existing.score === "number" ? existing.score : 0;
+            if (payload.passed && payload.problem_id && !solvedList.includes(payload.problem_id)) {
+                solvedList.push(payload.problem_id);
+                newScore += (typeof payload.score === "number" ? payload.score : 10);
+            }
+            const curLat = typeof existing.latency === "number" ? existing.latency : 0.0;
+            const lat = typeof payload.latency === "number" && payload.latency > 0 ? payload.latency : curLat;
+            const newLat = (curLat > 0 && lat > 0) ? Math.round(((curLat + lat) / 2) * 100) / 100 : (Math.round(lat * 100) / 100);
+            const now = Date.now();
+            const subRec = {
+                id: `SUB-${now}`,
+                problemId: payload.problem_id,
+                problemTitle: (payload.details && payload.details.title) || payload.problem_id,
+                mode: payload.mode || "challenge",
+                status: payload.passed ? "PASS" : "FAIL",
+                passed: Boolean(payload.passed),
+                score: payload.passed ? (payload.score || 0) : 0,
+                latency: lat,
+                runtime: `${lat} ms`,
+                timestamp: now,
+                date: new Date().toISOString(),
+                language: payload.language || "python",
+                code: payload.code || ""
+            };
+            const subsList = [subRec, ...(Array.isArray(existing.recentSubmissions) ? existing.recentSubmissions : [])].slice(0, 30);
+            const patch = {
+                problemsSolved: solvedList,
+                solvedCount: solvedList.length,
+                score: newScore,
+                attemptsCount: (existing.attemptsCount || 0) + 1,
+                latency: newLat,
+                tests: `${solvedList.length}/36 Verified`,
+                status: (payload.passed || newScore > 0) ? "solving" : (existing.status || "enrolled"),
+                recentSubmissions: subsList,
+                updatedAt: now
+            };
+            await window.fb.setDoc(ref, patch, { merge: true });
+            try {
+                await window.fb.addDoc(window.fb.collection(window.firebaseDb, "submission_logs"), {
+                    userEmail: eLow,
+                    problemId: payload.problem_id,
+                    mode: payload.mode || "challenge",
+                    score: subRec.score,
+                    latency: lat,
+                    passed: Boolean(payload.passed),
+                    createdAt: new Date().toISOString()
+                });
+            } catch (e) {}
+            const safeUser = { ...existing, ...patch };
+            delete safeUser.password;
+            console.log("[AlgoForge Firebase] Recorded submission in Firestore:", eLow, payload.problem_id, "score:", newScore);
+            return safeUser;
+        } catch (e) {
+            console.error("[AlgoForge Firebase] recordSubmission error:", e);
+            return null;
+        }
+    }
+};
+window.AlgoForgeFirebase = AlgoForgeFirebase;
+
 // Telemetry Logger for Challenge Arena
 
 function appendArenaLog(tag, message, colorClass = "text-primary-container") {
@@ -4412,10 +4639,29 @@ let userLeaderboardStats = {
 // Only users registered in the database are stored and rendered.
 async function syncLeaderboardFromDatabase() {
     try {
-        const resp = await fetch(`${API_BASE_URL}/auth/users`);
-        if (resp.ok) {
-            const data = await resp.json();
-            if (data && Array.isArray(data.users)) {
+        let fetchedUsers = null;
+        // 1. Primary: Read from Firebase Cloud Firestore
+        try {
+            const fbUsers = await AlgoForgeFirebase.getAllUsers();
+            if (Array.isArray(fbUsers) && fbUsers.length > 0) {
+                fetchedUsers = fbUsers;
+            }
+        } catch (e) {}
+
+        // 2. Fallback: Read from FastAPI backend (NeonDB PostgreSQL)
+        if (!fetchedUsers) {
+            const resp = await fetch(`${API_BASE_URL}/auth/users`);
+            if (resp.ok) {
+                const data = await resp.json();
+                if (data && Array.isArray(data.users)) {
+                    fetchedUsers = data.users;
+                }
+            }
+        }
+
+        if (Array.isArray(fetchedUsers)) {
+            const data = { users: fetchedUsers };
+            {
                 const dbMap = {};
                 let existingScores = {};
                 try { existingScores = JSON.parse(localStorage.getItem("algoforge_user_scores") || "{}"); } catch(e) {}
@@ -7214,45 +7460,77 @@ window.executeFastAuth = async function(mode = "LOGIN") {
         const themeCfg = THEME_CONFIG[chosenTheme] || { name: "Orange Stitch" };
         const initialAvatar = `https://api.dicebear.com/7.x/identicon/svg?seed=${encodeURIComponent(username)}`;
 
-        // 1. Persist new account directly to the database backend (await result!)
+        // 1. Persist new account to Firebase Cloud Firestore (primary) & mirror to FastAPI backend
         let dbRegisteredUser = null;
-        try {
-            const regResp = await fetch(`${API_BASE_URL}/auth/register`, {
+        let savedToFirebase = false;
+        const fbReg = await AlgoForgeFirebase.registerUser({
+            email: email.toLowerCase(),
+            password,
+            username,
+            theme: chosenTheme,
+            avatar: initialAvatar
+        });
+        if (fbReg && fbReg.ok) {
+            dbRegisteredUser = fbReg.user;
+            savedToFirebase = true;
+            // Best-effort background mirror to backend PostgreSQL
+            fetch(`${API_BASE_URL}/auth/register`, {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({
-                    email: email.toLowerCase(),
-                    password,
-                    username,
-                    theme: chosenTheme,
-                    avatar: initialAvatar
-                })
-            });
-            const regData = await regResp.json().catch(() => ({}));
-            if (!regResp.ok) {
-                if (banner && bannerText) {
-                    banner.className = "mb-3.5 p-3 rounded-xl text-xs font-semibold flex items-start gap-2.5 shadow-sm transition-all border bg-error/15 border-error/40 text-error";
-                    if (bannerIcon) {
-                        bannerIcon.className = "material-symbols-outlined text-[18px] text-error shrink-0";
-                        bannerIcon.textContent = "error";
-                    }
-                    bannerText.innerHTML = `<strong>Registration Error:</strong> ${escapeHtml(regData.detail || regData.message || "Could not complete registration in database.")}`;
-                    banner.classList.remove("hidden");
-                }
-                return;
-            }
-            dbRegisteredUser = regData.user || null;
-        } catch (netErr) {
+                body: JSON.stringify({ email: email.toLowerCase(), password, username, theme: chosenTheme, avatar: initialAvatar })
+            }).catch(() => {});
+        } else if (fbReg && !fbReg.unavailable && fbReg.status === 400) {
             if (banner && bannerText) {
                 banner.className = "mb-3.5 p-3 rounded-xl text-xs font-semibold flex items-start gap-2.5 shadow-sm transition-all border bg-error/15 border-error/40 text-error";
                 if (bannerIcon) {
                     bannerIcon.className = "material-symbols-outlined text-[18px] text-error shrink-0";
-                    bannerIcon.textContent = "wifi_off";
+                    bannerIcon.textContent = "error";
                 }
-                bannerText.innerHTML = `<strong>Database Unreachable:</strong> Unable to reach server to store your registration permanently. Please try again.`;
+                bannerText.innerHTML = `<strong>Registration Error:</strong> ${escapeHtml(fbReg.detail)}`;
                 banner.classList.remove("hidden");
             }
             return;
+        }
+
+        if (!savedToFirebase) {
+            try {
+                const regResp = await fetch(`${API_BASE_URL}/auth/register`, {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({
+                        email: email.toLowerCase(),
+                        password,
+                        username,
+                        theme: chosenTheme,
+                        avatar: initialAvatar
+                    })
+                });
+                const regData = await regResp.json().catch(() => ({}));
+                if (!regResp.ok) {
+                    if (banner && bannerText) {
+                        banner.className = "mb-3.5 p-3 rounded-xl text-xs font-semibold flex items-start gap-2.5 shadow-sm transition-all border bg-error/15 border-error/40 text-error";
+                        if (bannerIcon) {
+                            bannerIcon.className = "material-symbols-outlined text-[18px] text-error shrink-0";
+                            bannerIcon.textContent = "error";
+                        }
+                        bannerText.innerHTML = `<strong>Registration Error:</strong> ${escapeHtml(regData.detail || regData.message || "Could not complete registration in database.")}`;
+                        banner.classList.remove("hidden");
+                    }
+                    return;
+                }
+                dbRegisteredUser = regData.user || null;
+            } catch (netErr) {
+                if (banner && bannerText) {
+                    banner.className = "mb-3.5 p-3 rounded-xl text-xs font-semibold flex items-start gap-2.5 shadow-sm transition-all border bg-error/15 border-error/40 text-error";
+                    if (bannerIcon) {
+                        bannerIcon.className = "material-symbols-outlined text-[18px] text-error shrink-0";
+                        bannerIcon.textContent = "wifi_off";
+                    }
+                    bannerText.innerHTML = `<strong>Database Unreachable:</strong> Unable to reach Firebase or server to store your registration. Please try again.`;
+                    banner.classList.remove("hidden");
+                }
+                return;
+            }
         }
 
         // 2. Sync local cache and refresh leaderboard from database
@@ -7441,9 +7719,26 @@ window.executeFastAuth = async function(mode = "LOGIN") {
         return;
     }
 
-    // Authenticate directly against the persistent database FIRST
+    // Authenticate against Firebase Cloud Firestore first, then FastAPI backend fallback
     let backendVerifiedUser = null;
-    try {
+    const fbLogin = await AlgoForgeFirebase.loginUser(email.toLowerCase(), password);
+    if (fbLogin && fbLogin.ok) {
+        backendVerifiedUser = fbLogin.user;
+    } else if (fbLogin && fbLogin.status === 401) {
+        if (banner && bannerText) {
+            banner.className = "mb-3.5 p-3 rounded-xl text-xs font-semibold flex items-start gap-2.5 shadow-sm transition-all border bg-error/15 border-error/40 text-error";
+            if (bannerIcon) {
+                bannerIcon.className = "material-symbols-outlined text-[18px] text-error shrink-0";
+                bannerIcon.textContent = "error";
+            }
+            bannerText.innerHTML = `<strong>Authentication Failed:</strong> Incorrect password for <strong>${escapeHtml(email)}</strong>.`;
+            banner.classList.remove("hidden");
+        }
+        if (passInput) passInput.focus();
+        return;
+    }
+
+    if (!backendVerifiedUser) try {
         const authResp = await fetch(`${API_BASE_URL}/auth/login`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
@@ -14972,6 +15267,11 @@ function setupSettingsModal() {
                 } catch(e) {}
                 if (currentUser.email && currentUser.email.includes("@")) {
                     try {
+                        // Update Firebase Cloud Firestore profile
+                        await AlgoForgeFirebase.updateProfile(currentUser.email, {
+                            avatar: currentUser.avatar,
+                            theme: currentUser.theme
+                        });
                         const upResp = await fetch(`${API_BASE_URL}/auth/update-profile`, {
                             method: "POST",
                             headers: { "Content-Type": "application/json" },
@@ -15311,6 +15611,26 @@ function recordUserSubmission(sub) {
             }
             const derivedProbId = sub.problemId || sub.problem || (sub.title ? String(sub.title).split(":")[0].trim() : "AF-01");
             const derivedLatency = parseFloat(String(sub.latency || "0.8").replace(/[^\d.]/g, "")) || 0.8;
+
+            // Primary: Persist submission directly to Firebase Cloud Firestore
+            AlgoForgeFirebase.recordSubmission(activeEmail, {
+                problem_id: derivedProbId,
+                mode: sub.mode || "challenge",
+                score: numericScore,
+                latency: derivedLatency,
+                passed: isPassed,
+                code: sub.code || "",
+                language: sub.language || "python",
+                details: sub
+            }).then(fbUser => {
+                if (fbUser) {
+                    currentUser = { ...currentUser, ...fbUser };
+                    userLeaderboardStats.score = (typeof fbUser.score === "number") ? fbUser.score : userLeaderboardStats.score;
+                    localStorage.setItem("algoforge_user", JSON.stringify(currentUser));
+                    localStorage.setItem("algoforge_current_user", JSON.stringify(currentUser));
+                    if (typeof syncLeaderboardFromDatabase === "function") syncLeaderboardFromDatabase();
+                }
+            }).catch(() => {});
 
             fetch(`${API_BASE_URL}/user/record-submission`, {
                 method: "POST",
