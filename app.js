@@ -4640,23 +4640,46 @@ let userLeaderboardStats = {
 async function syncLeaderboardFromDatabase() {
     try {
         let fetchedUsers = null;
-        // 1. Primary: Read from Firebase Cloud Firestore
-        try {
-            const fbUsers = await AlgoForgeFirebase.getAllUsers();
-            if (Array.isArray(fbUsers) && fbUsers.length > 0) {
-                fetchedUsers = fbUsers;
-            }
-        } catch (e) {}
+        const mergedMap = new Map();
 
-        // 2. Fallback: Read from FastAPI backend (NeonDB PostgreSQL)
-        if (!fetchedUsers) {
+        // 1. Read backend users (NeonDB PostgreSQL) as base
+        try {
             const resp = await fetch(`${API_BASE_URL}/auth/users`);
             if (resp.ok) {
                 const data = await resp.json();
                 if (data && Array.isArray(data.users)) {
-                    fetchedUsers = data.users;
+                    data.users.forEach(u => {
+                        if (u && u.email) mergedMap.set(u.email.trim().toLowerCase(), u);
+                    });
                 }
             }
+        } catch (e) {}
+
+        // 2. Read Firebase Cloud Firestore (primary — overrides base on conflict)
+        try {
+            const fbUsers = await AlgoForgeFirebase.getAllUsers();
+            if (Array.isArray(fbUsers)) {
+                fbUsers.forEach(u => {
+                    if (u && u.email) {
+                        const k = u.email.trim().toLowerCase();
+                        const prev = mergedMap.get(k);
+                        if (prev) {
+                            mergedMap.set(k, {
+                                ...prev,
+                                ...u,
+                                score: Math.max(prev.score || 0, u.score || 0)
+                            });
+                        } else {
+                            mergedMap.set(k, u);
+                        }
+                    }
+                });
+            }
+        } catch (e) {}
+
+        if (mergedMap.size > 0) {
+            fetchedUsers = Array.from(mergedMap.values());
+            fetchedUsers.sort((a, b) => ((b.score || 0) - (a.score || 0)) || ((a.latency || 999) - (b.latency || 999)));
         }
 
         if (Array.isArray(fetchedUsers)) {
@@ -7639,6 +7662,30 @@ window.executeFastAuth = async function(mode = "LOGIN") {
 
     if (!existingAcc) {
         try {
+            const fbUserDoc = await AlgoForgeFirebase.getUser(email.toLowerCase());
+            if (fbUserDoc && fbUserDoc.email) {
+                existingAcc = {
+                    email: fbUserDoc.email.trim().toLowerCase(),
+                    username: fbUserDoc.username || email.split("@")[0],
+                    avatar: fbUserDoc.avatar || `https://api.dicebear.com/7.x/identicon/svg?seed=${encodeURIComponent(fbUserDoc.username || "cadet")}`,
+                    theme: fbUserDoc.theme || "orange",
+                    score: (typeof fbUserDoc.score === "number") ? fbUserDoc.score : 0,
+                    latency: (typeof fbUserDoc.latency === "number") ? fbUserDoc.latency : 0.0,
+                    tests: fbUserDoc.tests || "0/36 Verified",
+                    status: fbUserDoc.status || (fbUserDoc.score > 0 ? "solving" : "enrolled"),
+                    registeredAt: fbUserDoc.registeredAt || Date.now(),
+                    problemsSolved: fbUserDoc.problemsSolved || [],
+                    recentSubmissions: fbUserDoc.recentSubmissions || [],
+                    password: fbUserDoc.password || ""
+                };
+                registeredUsers[existingAcc.email] = existingAcc;
+                localStorage.setItem("algoforge_registered_users", JSON.stringify(registeredUsers));
+            }
+        } catch (e) {}
+    }
+
+    if (!existingAcc) {
+        try {
             const resp = await fetch(`${API_BASE_URL}/auth/users`);
             if (resp.ok) {
                 const data = await resp.json();
@@ -7775,6 +7822,16 @@ window.executeFastAuth = async function(mode = "LOGIN") {
                 backendVerifiedUser = authData.user;
                 if (authData.token) {
                     try { localStorage.setItem("algoforge_token", authData.token); } catch(e) {}
+                }
+                // Auto-mirror legacy NeonDB user into Firebase Firestore so Firestore stays complete
+                if (fbLogin && fbLogin.status === 404) {
+                    AlgoForgeFirebase.registerUser({
+                        email: authData.user.email,
+                        username: authData.user.username,
+                        password,
+                        theme: authData.user.theme || "orange",
+                        avatar: authData.user.avatar
+                    }).catch(() => {});
                 }
             }
         }
@@ -8160,7 +8217,17 @@ function setupLandingPageNavigation() {
 
         }
 
-        try { localStorage.setItem("algoforge_user", JSON.stringify(currentUser)); } catch(e) {}
+        try {
+            localStorage.setItem("algoforge_user", JSON.stringify(currentUser));
+            localStorage.setItem("algoforge_current_user", JSON.stringify(currentUser));
+            if (currentUser.email) localStorage.setItem("algoforge_user_email", currentUser.email);
+            if (currentUser.email && typeof AlgoForgeFirebase !== "undefined") {
+                AlgoForgeFirebase.updateProfile(currentUser.email, {
+                    avatar: currentUser.avatar,
+                    theme: currentUser.theme || "orange"
+                }).catch(() => {});
+            }
+        } catch(e) {}
 
         updateUserUI();
         if (typeof renderChallengeSideLeaderboard === "function") renderChallengeSideLeaderboard();
